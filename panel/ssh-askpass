@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/osascript -e 'tell current application to activate' -e 'text returned of (display dialog "请输入 Franka NUC 的 SSH 密码" default answer "" with hidden answer buttons {"取消", "登录"} default button "登录" cancel button "取消" with title "Franka 控制台 · SSH")'

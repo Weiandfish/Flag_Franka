@@ -1,0 +1,12 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+build/
+*.app/
+.franka-host
+nuc_known_hosts
+.env
+.env.*
+.venv/
+docs/local/
+.hostkey.*

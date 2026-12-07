@@ -1,0 +1,40 @@
+import AppKit
+import SceneKit
+import simd
+
+// Run on macOS with a graphical login. The test uses an isolated view and no SSH.
+@main struct ViewportCheck {
+    static func main() throws {
+        let root=URL(fileURLWithPath:FileManager.default.currentDirectoryPath)
+        _ = NSApplication.shared
+        let controller=Controller()
+        let window=NSWindow(contentRect:NSRect(x:0,y:0,width:740,height:500),styleMask:[.borderless],backing:.buffered, defer:false)
+        let view=ArmView(frame:window.contentRect(forFrameRect:window.frame))
+        window.contentView=view
+        try view.prepare(root);view.show(controller)
+        precondition(view.links.count==8 && !controller.running)
+        _ = view.snapshot()
+        func event(_ kind:NSEvent.EventType,_ location:CGPoint)->NSEvent {
+            NSEvent.mouseEvent(with:kind,location:location,modifierFlags:[],timestamp:0,
+                               windowNumber:window.windowNumber,context:nil,eventNumber:0,clickCount:1,pressure:1)!
+        }
+        for plane in Plane.allCases {
+            controller.draft=nil; controller.plane=plane;view.show(controller)
+            let initial=view.tip
+            let aim=initial + (plane == .yz ? V3(0,0.005,0) : V3(0.005,0,0))
+            func cursor(_ v:V3)->CGPoint {
+                let p=view.projectPoint(SCNVector3(v.x,v.y,v.z));return CGPoint(x:p.x,y:p.y)
+            }
+            view.mouseDown(with:event(.leftMouseDown,cursor(initial)))
+            view.mouseDragged(with:event(.leftMouseDragged,cursor(aim)))
+            view.mouseUp(with:event(.leftMouseUp,cursor(aim)))
+            guard let d=controller.draft else {fatalError("Handle drag did not create a draft")}
+            let fk=FR3.chain(d.angles)[7]
+            let error=simd_distance(fk.apply(d.tool),aim)
+            let orientation=(fk.r * FR3.chain(d.seed)[7].r.inverse).angle
+            precondition(d.valid && error<0.0002 && min(orientation,2 * .pi-orientation)<0.0011)
+            precondition(!controller.running && !controller.canFollow)
+            print(plane.rawValue,"5 mm drag, FK residual (mm)",error*1000)
+        }
+    }
+}

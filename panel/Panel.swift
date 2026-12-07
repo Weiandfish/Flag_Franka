@@ -1,0 +1,259 @@
+import SwiftUI
+import AppKit
+import Foundation
+import Darwin
+import simd
+
+struct Sample: Decodable {
+    let simulated: Bool
+    let mode: String
+    let fault, contact: Bool
+    let q, dq, pose: [Double]
+}
+struct Event: Decodable {
+    let event: String
+    let state: Sample?
+    let message: String?
+}
+
+final class Controller: ObservableObject {
+    @Published var host = UserDefaults.standard.string(forKey:"FrankaSSHHost") ??
+        (Bundle.main.object(forInfoDictionaryKey:"FrankaDefaultHost") as? String ?? "franka-nuc")
+    @Published var live = false
+    @Published var mode = "pose"
+    @Published var armed = false
+    @Published var running = false
+    @Published var ready = false
+    @Published var phase = "未连接"
+    @Published var sample: Sample?
+    @Published var message = "选择运行模式后连接 NUC。"
+    @Published var pressed: String?
+    @Published var readOnly = false
+    private var child: Process?
+    private var input: FileHandle?
+    private var timer: Timer?
+    private var pressID: String?
+    private var generation = UUID()
+    private var cancelling = false
+    private var errorTail = ""
+    private var receivedError = false
+    private var lastSample = Date.distantPast
+
+    @Published var plane = Plane.xy
+    @Published var draft: Draft?
+    @Published var viewReset = 0
+    var modelKey:String { sample.map{$0.simulated ? "sim":"arm"} ?? "offline" }
+    var modelAngles:[Double] {
+        guard let s=sample else{return FR3.sample}
+        if s.simulated && mode=="pose" {
+            let d=V3(s.pose[0]-0.4,s.pose[1],s.pose[2]-0.4)
+            return FR3.solve(s.q,tool:FR3.flange,delta:d).angles
+        }
+        return s.q
+    }
+    var measured:V3? { sample.map{V3($0.pose[0],$0.pose[1],$0.pose[2])} }
+    var modelTool:V3 {
+        guard sample?.simulated==false,let p=measured else{return FR3.flange}
+        let last=FR3.chain(modelAngles)[7]
+        return last.r.inverse.act(p-last.p)
+    }
+    func beginDraft(){
+        guard draft==nil,pressed==nil else{return}
+        let q=modelAngles
+        draft=Draft(seed:q,tool:modelTool,reference:measured,delta:.zero,angles:q,valid:true)
+    }
+    func setDelta(_ value:V3){
+        guard var d=draft,pressed==nil else{return}
+        let dist=simd_length(value)
+        d.delta=dist>0.18 ? value*(0.18/dist):value
+        let ik=FR3.solve(d.seed,tool:d.tool,delta:d.delta)
+        d.angles=ik.angles;d.valid=ik.valid;draft=d
+    }
+    var canFollow:Bool {
+        guard canJog,mode=="pose",let d=draft,d.valid,let ref=d.reference,let p=measured else{return false}
+        let distance=simd_distance(ref+d.delta,p)
+        return distance>0.00015 && distance<=0.008000001 && simd_distance(ref,p)<0.0008
+    }
+    var canJog: Bool {
+        running && ready && !cancelling && !readOnly && (!live || armed) &&
+        sample?.fault == false && sample?.contact == false && Date().timeIntervalSince(lastSample) < 0.65
+    }
+
+    func connect(read: Bool = false) {
+        guard child == nil else { return }
+        guard let root = Bundle.main.object(forInfoDictionaryKey: "FrankaProjectRoot") as? String else {
+            message = "请用项目中的启动脚本打开控制台。"; return
+        }
+        let work = URL(fileURLWithPath:root)
+        let config = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/franka-panel/config")
+        let proc = Process(), stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
+        proc.executableURL = URL(fileURLWithPath:"/usr/bin/python3")
+        proc.arguments = ["-u", work.appendingPathComponent("panel/franka_panel.py").path,
+                          "--host", host, "--mode", mode, "--ssh-config", config.path]
+        if live { proc.arguments?.append("--live") }
+        if read { proc.arguments?.append("--read") }
+        var env = ProcessInfo.processInfo.environment
+        env["SSH_ASKPASS"] = work.appendingPathComponent("panel/ssh-askpass").path
+        env["SSH_ASKPASS_REQUIRE"] = "force"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        proc.environment = env
+        proc.standardInput = stdin; proc.standardOutput = stdout; proc.standardError = stderr
+        draft=nil; UserDefaults.standard.set(host,forKey:"FrankaSSHHost")
+        generation = UUID(); let id = generation
+        child = proc; input = stdin.fileHandleForWriting
+        cancelling = false; receivedError = false; errorTail = ""; sample = nil
+        running = true; ready = false; armed = false; readOnly = read
+        phase = "连接中"; message = "正在通过 SSH 连接 " + host
+        do { try proc.run() } catch {
+            child=nil; input=nil; running=false; phase="连接失败"; message=error.localizedDescription; return
+        }
+        DispatchQueue.global(qos:.utility).async {
+            let all = stderr.fileHandleForReading.readDataToEndOfFile()
+            let text = String(decoding:all.suffix(2048), as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                guard self.generation == id else {return}
+                self.errorTail = text
+                if self.receivedError && !text.isEmpty { self.message = text }
+            }
+        }
+        DispatchQueue.global(qos:.userInitiated).async {
+            var buffer = Data()
+            while true {
+                let chunk = stdout.fileHandleForReading.availableData
+                if chunk.isEmpty { break }
+                buffer.append(chunk)
+                while let newline = buffer.firstIndex(of:10) {
+                    let line = Data(buffer[..<newline])
+                    buffer.removeSubrange(...newline)
+                    if let e = try? JSONDecoder().decode(Event.self,from:line) {
+                        DispatchQueue.main.async { if self.generation == id {self.handle(e)} }
+                    }
+                }
+            }
+            proc.waitUntilExit()
+            DispatchQueue.main.async {
+                guard self.generation == id else {return}
+                self.cancelPulse(); self.ready=false; self.armed=false
+                self.child=nil; self.input=nil; self.running=false
+                if self.cancelling { self.phase = self.receivedError ? "停止回报异常" : "已断开" }
+                else if proc.terminationStatus != 0 || self.receivedError {
+                    self.phase="连接或控制异常"
+                    if !self.errorTail.isEmpty {self.message=self.errorTail}
+                } else if !read {self.phase="已断开"}
+            }
+        }
+    }
+
+    private func handle(_ e: Event) {
+        if let s=e.state {sample=s; lastSample=Date()}
+        switch e.event {
+        case "ready":
+            if !cancelling {
+                ready=true; phase="就绪"
+                message = live ? "启用真机运动后，可执行末端目标或按住方向键点动。" : "模拟会话就绪，可预览并执行目标或按住方向键点动。"
+            }
+        case "read":
+            draft=nil
+            phase="只读快照"; message="已读取真机状态。数值为本次采样，不随机器人更新。"
+        case "moving": if !cancelling {phase=pressed == "7/1" ? "前往目标" : "点动中"; message="松开鼠标即可减速停止。"}
+        case "stopping":
+            ready=false; cancelPulse(); phase="减速中"
+        case "stopped":
+            draft=nil
+            ready=false; cancelPulse(); phase="已停稳"; message="NUC 已回报停止。"
+        case "error":
+            draft=nil
+            cancelPulse(); armed=false; ready=false; receivedError=true; phase="异常"
+            message=e.message ?? "NUC 连接失败"
+        default: break
+        }
+    }
+
+    private func send(_ obj:[String:Any]) {
+        guard let handle=input, let data=try? JSONSerialization.data(withJSONObject:obj) else {return}
+        do {try handle.write(contentsOf:data + Data([10]))}
+        catch {cancelPulse(); ready=false; armed=false}
+    }
+    private func cancelPulse() {
+        timer?.invalidate(); timer=nil; pressID=nil; pressed=nil
+    }
+    func begin(axis:Int, sign:Int) {
+        guard canJog, pressID == nil, NSApp.isActive else {return}
+        let id=UUID().uuidString
+        if axis == 7 {
+            guard canFollow,let d=draft,let ref=d.reference else{return}
+            let goal=ref+d.delta
+            send(["op":"target","id":id,"reference":[ref.x,ref.y,ref.z],"xyz":[goal.x,goal.y,goal.z],"time":Date().timeIntervalSince1970])
+        } else {
+            draft=nil
+            send(["op":"begin","id":id,"axis":axis,"sign":sign,"time":Date().timeIntervalSince1970])
+        }
+        pressID=id; pressed="\(axis)/\(sign)"
+        let t=Timer(timeInterval:0.045,repeats:true){[weak self] _ in
+            guard let self=self, self.pressID == id else {return}
+            guard self.canJog, NSApp.isActive, NSEvent.pressedMouseButtons & 1 != 0 else {
+                self.release();return
+            }
+            self.send(["op":"pulse","id":id,"time":Date().timeIntervalSince1970])
+        }
+        timer=t;RunLoop.main.add(t,forMode:.common)
+    }
+    func release() {
+        guard pressID != nil else {return}
+        cancelPulse(); ready=false; phase="减速中"
+        send(["op":"release"])
+    }
+    func stop() {
+        guard child != nil else {return}
+        draft=nil; cancelling=true; armed=false; ready=false; cancelPulse(); phase="正在断开"
+        send(["op":"quit"]);try? input?.close(); input=nil
+    }
+    func lostFocus() {
+        armed=false
+        if pressed != nil {release()}
+    }
+}
+
+let teal = Color(red:0.00,green:0.40,blue:0.38)
+let ink = Color(red:0.10,green:0.18,blue:0.21)
+let muted = Color(red:0.30,green:0.37,blue:0.39)
+
+final class HoldView:NSView {
+    var beginAction:()->Void = {}
+    var endAction:()->Void = {}
+    var enabled=true
+    override func mouseDown(with event:NSEvent){if enabled {beginAction()}}
+    override func mouseUp(with event:NSEvent){endAction()}
+    override func mouseDragged(with event:NSEvent){
+        if !bounds.contains(convert(event.locationInWindow,from:nil)){endAction()}
+    }
+    override func acceptsFirstMouse(for event:NSEvent?) -> Bool {false}
+}
+struct PressSurface:NSViewRepresentable {
+    let enabled:Bool, begin:()->Void, end:()->Void
+    func makeNSView(context:Context)->HoldView {HoldView()}
+    func updateNSView(_ v:HoldView, context:Context) {v.enabled=enabled;v.beginAction=begin;v.endAction=end}
+}
+struct JogButton:View {
+    @ObservedObject var c:Controller
+    let axis:Int, sign:Int
+    var body:some View {
+        let active = c.pressed == "\(axis)/\(sign)"
+        ZStack {
+            RoundedRectangle(cornerRadius:6).fill(active ? teal : (c.canJog ? Color(red:0.87,green:0.93,blue:0.91) : Color.gray.opacity(0.10)))
+            Image(systemName:sign>0 ? "plus" : "minus").font(.system(size:12,weight:.bold))
+                .foregroundStyle(active ? .white : (c.canJog ? teal : .gray))
+            PressSurface(enabled:c.canJog,begin:{c.begin(axis:axis,sign:sign)},end:{c.release()})
+        }.frame(width:46,height:28).help("按住点动，松开停止")
+    }
+}
+
+#if !STUDIO_TEST
+@main struct FrankaPanelApp:App {
+    init(){signal(SIGPIPE,SIG_IGN)}
+    var body:some Scene {
+        Window("Franka 控制台",id:"main"){Panel()}.defaultSize(width:1120,height:730)
+    }
+}
+
+#endif
