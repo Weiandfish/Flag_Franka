@@ -58,7 +58,7 @@ struct Panel: View {
     }
     var feedback:some View {
         HStack(spacing:16){
-            VStack(alignment:.leading,spacing:5){Text("末端位置").font(.headline);mono("BASE / mm",10).foregroundStyle(muted)}
+            VStack(alignment:.leading,spacing:5){Text(c.sample?.simulated == false ? "实测末端位置" : "末端位置").font(.headline);mono("BASE / mm",10).foregroundStyle(muted)}
             Divider().frame(height:33)
             ForEach(0..<3,id:\.self){i in
                 VStack(alignment:.leading,spacing:1){mono(["X","Y","Z"][i],10).foregroundStyle(muted);mono(value(i),20)}
@@ -82,7 +82,7 @@ struct Panel: View {
         }
     }
     var draftControls:some View {
-        let d=c.draft?.delta ?? .zero, mm=simd_length(d)*1000
+        let d=c.draft?.delta ?? .zero
         return VStack(alignment:.leading,spacing:8){
             HStack{Text("末端目标").font(.headline);Spacer()
                 Button("清除"){c.draft=nil}.buttonStyle(.plain).foregroundStyle(teal).disabled(c.draft==nil || c.pressed != nil)}
@@ -104,8 +104,12 @@ struct Panel: View {
                 Label(c.pressed == "7/1" ? "正在前往目标 · 松手停止" : "按住前往目标",systemImage:"hand.point.up.left.fill").font(.callout.bold()).foregroundStyle(c.canFollow ? ink:muted)
                 PressSurface(enabled:c.canFollow,begin:{c.begin(axis:7,sign:1)},end:{c.release()})
             }.frame(height:30)
-            Text(c.draft?.valid == false ? "当前目标的逆运动学未收敛。" : (mm>8.001 ? "预览 \(String(format:"%.1f",mm)) mm · 执行范围为 8 mm" : "微调每次 1 mm · 保持姿态 · 松手即停"))
-                .font(.caption2).foregroundStyle(muted)
+            Text(c.targetHint)
+                .font(.caption).foregroundStyle(muted).fixedSize(horizontal:false,vertical:true)
+            if c.draftTooFar {
+                Button("沿原方向缩短预览至 5 mm") { c.shortenPreview() }
+                    .disabled(c.pressed != nil)
+            }
         }
     }
     var jog:some View {

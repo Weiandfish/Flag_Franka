@@ -36,5 +36,14 @@ import simd
             precondition(!controller.running && !controller.canFollow)
             print(plane.rawValue,"5 mm drag, FK residual (mm)",error*1000)
         }
+        controller.setDelta(V3(-0.0753, 0.0055, 0))
+        let before = controller.draft!.delta
+        precondition(controller.draftTooFar && !controller.canFollow && controller.targetHint.contains("8 mm"))
+        controller.shortenPreview()
+        let after = controller.draft!.delta
+        precondition(abs(simd_length(after) - 0.005) < 1e-10)
+        precondition(simd_distance(simd_normalize(before), simd_normalize(after)) < 1e-9)
+        precondition(!controller.running && !controller.canFollow)
+        print("Oversized target shortened to a 5 mm offline preview in the original direction")
     }
 }

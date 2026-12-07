@@ -69,10 +69,43 @@ final class Controller: ObservableObject {
         let ik=FR3.solve(d.seed,tool:d.tool,delta:d.delta)
         d.angles=ik.angles;d.valid=ik.valid;draft=d
     }
+    static let targetLimit = 0.008000001  // metres, including rounding at 8 mm
+
+    var draftTooFar: Bool {
+        guard let d = draft else { return false }
+        return simd_length(d.delta) > Self.targetLimit
+    }
+
+    func shortenPreview() {
+        guard let d = draft, draftTooFar, pressed == nil else { return }
+        setDelta(simd_normalize(d.delta) * 0.005)
+    }
+
+    var targetHint: String {
+        guard let d = draft else { return "拖动末端或用 ± 设定目标，再按住执行。" }
+        if pressed == "7/1" { return "正在发送目标，可在左下方查看末端位置反馈。" }
+        if draftTooFar {
+            return String(format: "当前 %.1f mm，超出单次 8 mm。可沿原方向缩短预览。", simd_length(d.delta) * 1000)
+        }
+        if !d.valid { return "逆运动学未收敛，请移动目标或缩短距离。" }
+        if !running || readOnly { return "当前仅预览。选择末端模式并连接控制器后重新设定目标。" }
+        if mode != "pose" { return "当前为关节点动。断开并选择末端模式后重新连接。" }
+        if sample?.fault == true || sample?.contact == true { return "检测到故障或接触，请检查机器人状态。" }
+        if !ready { return "请等待控制器就绪。" }
+        if live && !armed { return "真机运动已关闭。现场确认后，在上方打开「启用真机运动」。" }
+        guard let ref = d.reference, let p = measured else { return "请清除目标，并从最新反馈重新设定。" }
+        if simd_distance(ref,p) >= 0.0008 { return "末端起点已改变。请清除目标后重新设定。" }
+        if !canJog { return "正在等待最新状态反馈。" }
+        let distance = simd_distance(ref + d.delta, p)
+        if distance <= 0.00015 { return "距离小于执行阈值，可用 ± 微调 1 mm。" }
+        if distance > Self.targetLimit { return "当前反馈到目标超过 8 mm，请缩短目标。" }
+        return live ? "真机已启用。按住执行，松手减速停止。" : "模拟已就绪。按住执行可查看模拟反馈。"
+    }
+
     var canFollow:Bool {
-        guard canJog,mode=="pose",let d=draft,d.valid,let ref=d.reference,let p=measured else{return false}
+        guard canJog,mode=="pose",let d=draft,d.valid,!draftTooFar,let ref=d.reference,let p=measured else{return false}
         let distance=simd_distance(ref+d.delta,p)
-        return distance>0.00015 && distance<=0.008000001 && simd_distance(ref,p)<0.0008
+        return distance>0.00015 && distance<=Self.targetLimit && simd_distance(ref,p)<0.0008
     }
     var canJog: Bool {
         running && ready && !cancelling && !readOnly && (!live || armed) &&
