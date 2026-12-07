@@ -38,7 +38,7 @@ struct Panel: View {
                 HStack(alignment:.top){
                     VStack(alignment:.leading,spacing:4){
                         mono("FR3   /   7 DOF",12).foregroundStyle(.white)
-                        Text(c.draft != nil ? "目标姿态预览" : (c.sample == nil ? "离线模型" : (c.sample!.simulated ? "模拟关节姿态":"实测关节姿态")))
+                        Text(c.draft != nil && !c.directDrag ? "目标姿态预览" : (c.sample == nil ? "离线模型" : (c.sample!.simulated ? "模拟关节姿态":"实测关节姿态")))
                             .font(.caption).foregroundStyle(.white.opacity(0.72))
                     }
                     Spacer()
@@ -51,7 +51,7 @@ struct Panel: View {
                     Text("末端").font(.caption.bold())
                     if c.draft != nil{Circle().fill(orange).frame(width:7,height:7);Text("目标").font(.caption.bold())}
                     Spacer()
-                    Text("拖动光点设定目标 · 拖空白旋转 · 滚动缩放").font(.caption)
+                    Text(c.directDrag ? "按住末端拖动 · 松手停止" : "拖动光点设定目标 · 拖空白旋转 · 滚动缩放").font(.caption)
                 }.foregroundStyle(.white.opacity(0.82)).padding(9).background(marine.opacity(0.90),in:Capsule())
             }.padding(16)
         }.clipShape(RoundedRectangle(cornerRadius:14))
@@ -86,29 +86,38 @@ struct Panel: View {
         return VStack(alignment:.leading,spacing:8){
             HStack{Text("末端目标").font(.headline);Spacer()
                 Button("清除"){c.draft=nil}.buttonStyle(.plain).foregroundStyle(teal).disabled(c.draft==nil || c.pressed != nil)}
+            Picker("末端交互", selection:$c.directDrag) {
+                Text("预览目标").tag(false)
+                Text("拖动控制").tag(true)
+            }.labelsHidden().pickerStyle(.segmented).disabled(c.pressed != nil || c.mode != "pose")
             HStack{Text("拖动平面").font(.caption).foregroundStyle(muted)
                 Picker("",selection:$c.plane){ForEach(Plane.allCases,id:\.self){Text($0.rawValue).tag($0)}}
                     .labelsHidden().pickerStyle(.segmented)}
-            HStack{ForEach(0..<3,id:\.self){i in
-                VStack(alignment:.leading,spacing:3){
-                    mono(["ΔX","ΔY","ΔZ"][i],10).foregroundStyle(muted)
-                    mono(String(format:"%+.1f",d[i]*1000),15)
-                    HStack(spacing:7){ForEach([-1,1],id:\.self){sign in
-                        Button{c.beginDraft();var v=c.draft?.delta ?? .zero;v[i]+=Double(sign)*0.001;c.setDelta(v)}
-                        label:{Image(systemName:sign>0 ? "plus":"minus").frame(width:17)}.buttonStyle(.borderless)
-                    }}
-                }.frame(maxWidth:.infinity,alignment:.leading)
-            }}.padding(8).background(paper,in:RoundedRectangle(cornerRadius:6)).disabled(c.pressed != nil)
-            ZStack{
-                RoundedRectangle(cornerRadius:7).fill(c.canFollow ? orange:paper)
-                Label(c.pressed == "7/1" ? "正在前往目标 · 松手停止" : "按住前往目标",systemImage:"hand.point.up.left.fill").font(.callout.bold()).foregroundStyle(c.canFollow ? ink:muted)
-                PressSurface(enabled:c.canFollow,begin:{c.begin(axis:7,sign:1)},end:{c.release()})
-            }.frame(height:30)
-            Text(c.targetHint)
-                .font(.caption).foregroundStyle(muted).fixedSize(horizontal:false,vertical:true)
-            if c.draftTooFar {
-                Button("沿原方向缩短预览至 5 mm") { c.shortenPreview() }
-                    .disabled(c.pressed != nil)
+            if c.directDrag {
+                Text(!c.running ? "选择末端模式并连接控制器。" : (c.live && !c.armed ? "请先打开「启用真机运动」。" : "按住绿色末端沿所选平面拖动，松手减速。单次行程 8 mm，最高 3 mm/s。"))
+                    .font(.caption).foregroundStyle(muted).fixedSize(horizontal:false, vertical:true)
+            } else {
+                HStack{ForEach(0..<3,id:\.self){i in
+                    VStack(alignment:.leading,spacing:3){
+                        mono(["ΔX","ΔY","ΔZ"][i],10).foregroundStyle(muted)
+                        mono(String(format:"%+.1f",d[i]*1000),15)
+                        HStack(spacing:7){ForEach([-1,1],id:\.self){sign in
+                            Button{c.beginDraft();var v=c.draft?.delta ?? .zero;v[i]+=Double(sign)*0.001;c.setDelta(v)}
+                            label:{Image(systemName:sign>0 ? "plus":"minus").frame(width:17)}.buttonStyle(.borderless)
+                        }}
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }}.padding(8).background(paper,in:RoundedRectangle(cornerRadius:6)).disabled(c.pressed != nil)
+                ZStack{
+                    RoundedRectangle(cornerRadius:7).fill(c.canFollow ? orange:paper)
+                    Label(c.pressed == "7/1" ? "正在前往目标 · 松手停止" : "按住前往目标",systemImage:"hand.point.up.left.fill").font(.callout.bold()).foregroundStyle(c.canFollow ? ink:muted)
+                    PressSurface(enabled:c.canFollow,begin:{c.begin(axis:7,sign:1)},end:{c.release()})
+                }.frame(height:30)
+                Text(c.targetHint)
+                    .font(.caption).foregroundStyle(muted).fixedSize(horizontal:false,vertical:true)
+                if c.draftTooFar {
+                    Button("沿原方向缩短预览至 5 mm") { c.shortenPreview() }
+                        .disabled(c.pressed != nil)
+                }
             }
         }
     }
@@ -147,7 +156,8 @@ struct Panel: View {
             Text(c.message).font(.caption).foregroundStyle(muted).lineLimit(2).textSelection(.enabled)
         }.padding(18).background(paper).foregroundStyle(ink).preferredColorScheme(.light)
         .frame(minWidth:880,minHeight:600)
-        .onChange(of:c.mode){c.draft=nil}.onChange(of:c.live){c.draft=nil}
+        .onChange(of:c.directDrag){c.draft=nil}
+        .onChange(of:c.mode){c.draft=nil; c.directDrag=false}.onChange(of:c.live){c.draft=nil}
         .onReceive(NotificationCenter.default.publisher(for:NSApplication.didResignActiveNotification)){_ in c.lostFocus()}
         .onReceive(NotificationCenter.default.publisher(for:NSWindow.didResignKeyNotification)){_ in c.lostFocus()}
         .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)){_ in c.stop()}

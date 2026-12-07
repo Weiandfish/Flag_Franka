@@ -110,7 +110,7 @@ final class ArmView:SCNView {
     func show(_ c:Controller){
         guard loaded else{return}
         ctl=c;plane=c.plane
-        let q=c.draft?.angles ?? c.modelAngles
+        let q=c.directDrag ? c.modelAngles : (c.draft?.angles ?? c.modelAngles)
         let frames=FR3.chain(q), wrist=frames[7]
         let tool=c.draft?.tool ?? c.modelTool
         let reference=FR3.chain(c.modelAngles)[7].apply(c.modelTool)
@@ -145,19 +145,29 @@ final class ArmView:SCNView {
         let h=projectPoint(point(tip))
         if hypot(Double(p.x)-Double(h.x),Double(p.y)-Double(h.y))<24,let c=ctl,c.pressed==nil,
            let hit=intersection(p,at:tip){
+            if c.directDrag {
+                guard c.canJog, c.mode == "pose", NSApp.isActive else { return }
+                c.draft=nil
+            }
             c.beginDraft();dragOrigin=hit;dragStart=tip;startDelta=c.draft?.delta ?? .zero
         }
     }
     override func mouseDragged(with e:NSEvent){
         let p=convert(e.locationInWindow,from:nil)
         if let o=dragOrigin,let anchor=dragStart,let hit=intersection(p,at:anchor){
-            ctl?.setDelta(startDelta+hit-o)
+            let stale = ProcessInfo.processInfo.systemUptime - e.timestamp >= 0.20
+            let released = NSEvent.pressedMouseButtons & 1 == 0
+            if ctl?.directDrag == true && (!bounds.contains(p) || stale || released) {
+                ctl?.endHandle()
+            } else {
+                ctl?.moveHandle(startDelta+hit-o)
+            }
         }else if dragOrigin==nil{
             yaw -= Double(p.x-last.x)*0.009;elevation=max(0.09,min(1.40,elevation-Double(p.y-last.y)*0.008));updateCamera()
         }
         last=p
     }
-    override func mouseUp(with e:NSEvent){dragOrigin=nil;dragStart=nil}
+    override func mouseUp(with e:NSEvent){if dragOrigin != nil { ctl?.endHandle() };dragOrigin=nil;dragStart=nil}
     override func scrollWheel(with e:NSEvent){
         scale=max(0.25,min(1.25,scale*exp(-Double(e.scrollingDeltaY)*0.012)));updateCamera()
     }

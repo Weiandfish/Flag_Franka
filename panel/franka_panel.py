@@ -21,6 +21,13 @@ def emit(event, **fields):
     print(json.dumps({"event": event, **fields}, allow_nan=False), flush=True)
 
 
+def point3(values):
+    xyz = tuple(values)
+    if len(xyz) != 3 or not all(math.isfinite(v) for v in xyz):
+        raise ValueError("invalid Cartesian coordinates")
+    return xyz
+
+
 class Buttons:
     def __init__(self, axes):
         self.axes = axes
@@ -28,6 +35,7 @@ class Buttons:
         self.closed = False
         self.enabled = False
         self.press = None
+        self.drag_target = None
         self.expires = 0.
         self.release_pending = False
 
@@ -61,10 +69,16 @@ class Buttons:
                         if len(xyz) != 3 or len(reference) != 3 or not all(math.isfinite(v) for v in xyz + reference):
                             raise ValueError("invalid Cartesian target")
                         self.press = (key, 'target', (xyz, reference))
+                    elif op == "drag" and self.press is None and self.axes == 6:
+                        reference = point3(msg["reference"])
+                        self.drag_target = point3(msg["xyz"])
+                        self.press = (key, "drag", reference)
                     elif op == "pulse":
                         if not self.press or self.press[0] != key or now >= self.expires:
                             self.press = None
                             continue
+                        if self.press[1] == "drag":
+                            self.drag_target = point3(msg["xyz"])
                     else:
                         continue
                     self.expires = now + PULSE_TTL - age
@@ -80,6 +94,12 @@ class Buttons:
             if time.monotonic() >= self.expires:
                 self.press = None
             return self.closed, self.press
+
+    def latest_target(self, press):
+        with self.lock:
+            if self.closed or self.press != press or time.monotonic() >= self.expires:
+                return None
+            return self.drag_target
 
     def take_release(self):
         with self.lock:
@@ -105,12 +125,63 @@ def rotated(q, axis, angle):
     return [k*a+x*w+y*c-z*b, k*b-x*c+y*w+z*a, k*c+x*b-y*a+z*w, k*w-x*a-y*b-z*c]
 
 
+def follow_drag(arm, buttons, press, first):
+    pose = first["pose"].copy()
+    start = pose[:3]
+    reference = press[2]
+    if arm.mode != "pose" or math.dist(reference, start) > 0.0008:
+        raise ValueError("末端起点已改变，请松开后重新拖动")
+    remaining = 0.008
+    last = time.monotonic()
+    while remaining > 1e-9:
+        target = buttons.latest_target(press)
+        if target is None:
+            break
+        if math.dist(reference, target) > 0.008000001:
+            raise ValueError("拖动目标超出范围")
+        # Express the gesture relative to the fresh FCI origin, with fixed orientation.
+        desired = [s + (t - r) for s, t, r in zip(start, target, reference)]
+        now = time.monotonic()
+        dt = now - last
+        last = now
+        if dt > PULSE_TTL:
+            break
+        distance = math.dist(desired, pose[:3])
+        step = min(distance, remaining, 0.003 * min(dt, TICK * 1.5))
+        if step > 0:
+            for i in range(3):
+                pose[i] += (desired[i] - pose[i]) * step / distance
+            remaining -= step
+        if buttons.current() != (False, press):
+            break
+        state = arm.send_pose(pose)
+        emit("sample", state=state)
+        if state["contact"] or state["fault"]:
+            break
+        time.sleep(max(0., now + TICK - time.monotonic()))
+
+
 def jog(arm, buttons, press):
-    _, axis, sign = press
-    joint = arm.mode == "joint"
+    axis = press[1]
     first = arm.observe()
     if first["fault"] or first["contact"] or first["mode"] != "idle":
         raise RuntimeError("控制器未处于可点动的空闲状态")
+    emit("moving", state=first)
+    if axis == "drag":
+        follow_drag(arm, buttons, press, first)
+    else:
+        jog_axis_or_target(arm, buttons, press, first)
+    buttons.ready(False)
+    emit("stopping")
+    final = arm.stop()
+    if final["status"] != "stopped" or final["fault"] or final["contact"]:
+        raise SessionError("NUC 结束点动：" + final["status"])
+    emit("stopped", state=final)
+
+
+def jog_axis_or_target(arm, buttons, press, first):
+    _, axis, sign = press
+    joint = arm.mode == "joint"
     base = first["q" if joint else "pose"]
     direction = None
     if axis == "target":
@@ -127,7 +198,6 @@ def jog(arm, buttons, press):
     distance = 0.
     reached_at = None
     last = time.monotonic()
-    emit("moving", state=first)
     while buttons.current() == (False, press):
         now = time.monotonic()
         dt = now - last
@@ -155,12 +225,6 @@ def jog(arm, buttons, press):
             if now-reached_at >= 0.8:
                 break
         time.sleep(max(0., last + TICK - time.monotonic()))
-    buttons.ready(False)
-    emit("stopping")
-    final = arm.stop()
-    if final["status"] != "stopped" or final["fault"] or final["contact"]:
-        raise SessionError("NUC 结束点动：" + final["status"])
-    emit("stopped", state=final)
 
 
 def run(args):

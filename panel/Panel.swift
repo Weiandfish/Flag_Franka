@@ -39,6 +39,7 @@ final class Controller: ObservableObject {
     private var receivedError = false
     private var lastSample = Date.distantPast
 
+    @Published var directDrag = false
     @Published var plane = Plane.xy
     @Published var draft: Draft?
     @Published var viewReset = 0
@@ -63,11 +64,36 @@ final class Controller: ObservableObject {
         draft=Draft(seed:q,tool:modelTool,reference:measured,delta:.zero,angles:q,valid:true)
     }
     func setDelta(_ value:V3){
-        guard var d=draft,pressed==nil else{return}
+        guard var d=draft,pressed==nil || pressed=="drag" else{return}
         let dist=simd_length(value)
-        d.delta=dist>0.18 ? value*(0.18/dist):value
+        let limit = directDrag ? 0.008 : 0.18
+        d.delta=dist>limit ? value*(limit/dist):value
         let ik=FR3.solve(d.seed,tool:d.tool,delta:d.delta)
         d.angles=ik.angles;d.valid=ik.valid;draft=d
+    }
+    func moveHandle(_ offset: V3) {
+        guard directDrag else { setDelta(offset); return }
+        guard let reference = draft?.reference, canJog, mode == "pose", NSApp.isActive else {
+            endHandle(); return
+        }
+        setDelta(offset)
+        guard let d = draft, d.valid else { endHandle(); return }
+        if pressed == nil && simd_length(d.delta) > 0.00015 {
+            guard let actual = measured, simd_distance(reference, actual) < 0.0008 else {
+                endHandle(); return
+            }
+            let id = UUID().uuidString
+            let goal = reference + d.delta
+            send(["op":"drag", "id":id, "reference":[reference.x,reference.y,reference.z],
+                  "xyz":[goal.x,goal.y,goal.z], "time":Date().timeIntervalSince1970])
+            startPulse(id, label:"drag")
+        }
+    }
+
+    func endHandle() {
+        guard directDrag else { return }
+        if pressed == "drag" { release() }
+        draft = nil
     }
     static let targetLimit = 0.008000001  // metres, including rounding at 8 mm
 
@@ -188,7 +214,7 @@ final class Controller: ObservableObject {
         case "read":
             draft=nil
             phase="只读快照"; message="已读取真机状态。数值为本次采样，不随机器人更新。"
-        case "moving": if !cancelling {phase=pressed == "7/1" ? "前往目标" : "点动中"; message="松开鼠标即可减速停止。"}
+        case "moving": if !cancelling {phase=pressed == "drag" ? "拖动跟随中" : (pressed == "7/1" ? "前往目标" : "点动中"); message="松开鼠标即可减速停止。"}
         case "stopping":
             ready=false; cancelPulse(); phase="减速中"
         case "stopped":
@@ -208,6 +234,7 @@ final class Controller: ObservableObject {
         catch {cancelPulse(); ready=false; armed=false}
     }
     private func cancelPulse() {
+        if pressed == "drag" { draft = nil }
         timer?.invalidate(); timer=nil; pressID=nil; pressed=nil
     }
     func begin(axis:Int, sign:Int) {
@@ -221,13 +248,23 @@ final class Controller: ObservableObject {
             draft=nil
             send(["op":"begin","id":id,"axis":axis,"sign":sign,"time":Date().timeIntervalSince1970])
         }
-        pressID=id; pressed="\(axis)/\(sign)"
+        startPulse(id, label:"\(axis)/\(sign)")
+    }
+
+    private func startPulse(_ id:String, label:String) {
+        pressID=id; pressed=label
         let t=Timer(timeInterval:0.045,repeats:true){[weak self] _ in
             guard let self=self, self.pressID == id else {return}
             guard self.canJog, NSApp.isActive, NSEvent.pressedMouseButtons & 1 != 0 else {
                 self.release();return
             }
-            self.send(["op":"pulse","id":id,"time":Date().timeIntervalSince1970])
+            var pulse: [String:Any] = ["op":"pulse","id":id,"time":Date().timeIntervalSince1970]
+            if label == "drag" {
+                guard let d = self.draft, d.valid, let ref = d.reference else { self.release(); return }
+                let goal = ref + d.delta
+                pulse["xyz"] = [goal.x,goal.y,goal.z]
+            }
+            self.send(pulse)
         }
         timer=t;RunLoop.main.add(t,forMode:.common)
     }
@@ -242,6 +279,7 @@ final class Controller: ObservableObject {
         send(["op":"quit"]);try? input?.close(); input=nil
     }
     func lostFocus() {
+        endHandle()
         armed=false
         if pressed != nil {release()}
     }

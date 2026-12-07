@@ -44,6 +44,12 @@ import simd
         precondition(abs(simd_length(after) - 0.005) < 1e-10)
         precondition(simd_distance(simd_normalize(before), simd_normalize(after)) < 1e-9)
         precondition(!controller.running && !controller.canFollow)
+        controller.directDrag = true
+        controller.setDelta(before)
+        precondition(abs(simd_length(controller.draft!.delta) - 0.008) < 1e-10)
+        controller.moveHandle(before)
+        precondition(controller.draft == nil && controller.pressed == nil)
+        print("Direct drag clamps the target to 8 mm and cannot arm offline")
         print("Oversized target shortened to a 5 mm offline preview in the original direction")
     }
 }

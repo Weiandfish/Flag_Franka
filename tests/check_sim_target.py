@@ -12,7 +12,9 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def check(host, config, release_early):
+def check(host, config, scenario):
+    release_early = scenario == "release"
+    drag = scenario in ("steer", "lost-pulse", "budget")
     command = [sys.executable, "-u", str(ROOT / "panel/franka_panel.py"),
                "--host", host, "--mode", "pose"]
     if config:
@@ -41,17 +43,24 @@ def check(host, config, release_early):
             distance = 0.006 if release_early else 0.003
             delta = [distance * 0.8, distance * 0.6, 0]
             target = [p + d for p, d in zip(pose, delta)]
-            send("target", xyz=target, reference=pose[:3])
+            if drag:
+                target = [pose[0] + 0.008, pose[1], pose[2]]
+            send("drag" if drag else "target", xyz=target, reference=pose[:3])
             started = time.monotonic()
             next_pulse = started
             released = False
+            max_x = pose[0]
             while time.monotonic() - started < 8:
                 now = time.monotonic()
-                if release_early and not released and now - started >= 0.55:
+                elapsed = now - started
+                if scenario == "steer" and elapsed > 0.7:
+                    target = [pose[0] - 0.002, pose[1] + 0.002, pose[2]]
+                release_due = (release_early and elapsed >= 0.55) or (scenario == "steer" and elapsed >= 2.3)
+                if release_due and not released:
                     send("release")
                     released = True
-                if not released and now >= next_pulse:
-                    send("pulse")
+                if not released and now >= next_pulse and not (scenario == "lost-pulse" and elapsed > 0.55):
+                    send("pulse", **({"xyz": target} if drag else {}))
                     next_pulse = now + 0.045
                 try:
                     event = events.get(timeout=0.015)
@@ -59,13 +68,22 @@ def check(host, config, release_early):
                     continue
                 if event["event"] in ("error", "closed"):
                     raise RuntimeError(event)
+                if event["event"] == "sample":
+                    max_x = max(max_x, event["state"]["pose"][0])
                 if event["event"] == "stopped":
                     state = event["state"]
                     end = state["pose"]
                     assert state["simulated"] and state["status"] == "stopped"
                     assert math.dist(pose[3:], end[3:]) < 1e-6
                     moved = math.dist(end[:3], pose[:3])
-                    if release_early:
+                    if scenario == "steer":
+                        assert released and max_x - pose[0] > 0.0004, max_x
+                        assert end[0] < pose[0] and end[1] > pose[1] + 0.0005, end
+                    elif scenario == "lost-pulse":
+                        assert not released and elapsed < 1.5 and 0 < moved < 0.0035, (elapsed, moved)
+                    elif scenario == "budget":
+                        assert not released and 0.0065 < moved <= 0.0081, moved
+                    elif release_early:
                         assert released and 0 < moved < distance - 0.001, moved
                     else:
                         assert math.dist(target, end[:3]) < 0.0004, end
@@ -89,6 +107,6 @@ if __name__ == "__main__":
     parser.add_argument("host")
     parser.add_argument("--ssh-config")
     args = parser.parse_args()
-    for release in (False, True):
-        moved = check(args.host, args.ssh_config, release)
-        print("released early" if release else "completed target", f"{moved * 1000:.3f} mm")
+    for scenario in ("target", "release", "steer", "lost-pulse", "budget"):
+        moved = check(args.host, args.ssh_config, scenario)
+        print(scenario, f"{moved * 1000:.3f} mm", flush=True)
